@@ -28,7 +28,7 @@ import os
 import re
 import sys
 import logging
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -495,6 +495,12 @@ AI_HIVE_TAGS: Set[str] = {
 # Creators who only publish AI-generated content: every video of theirs is
 # flagged regardless of metadata (evidence "creator:<name>"). Hive usernames,
 # lowercase.
+#
+# The live list is the Mongo collection `subtitles-ai-creators` (managed from
+# the curation admin panel: "AI Creator" checkbox on /creators) — callers pass it in as
+# detect_ai_generated(..., ai_creators=db.get_ai_creators()). This set is only
+# the fallback used when no list is passed (tests, or Mongo unreachable before
+# the first successful read), and was the seed for that collection.
 AI_CREATORS: Set[str] = {
     'zoorisas-ia',
     'mdmilon12',
@@ -578,16 +584,19 @@ _CUE_WINDOW = 60
 
 
 def detect_ai_generated(hive_tags: Any, title: str = '', body: str = '',
-                        author: str = '') -> Tuple[bool, List[str]]:
+                        author: str = '',
+                        ai_creators: Optional[Iterable[str]] = None) -> Tuple[bool, List[str]]:
     """
     Best-effort "was this AI-made" flag from metadata alone — no transcript,
-    no model. Checked in order: the creator (AI_CREATORS), the author's Hive
+    no model. Checked in order: the creator (`ai_creators`, falling back to
+    AI_CREATORS when None), the author's Hive
     tags, then title/description text. Returns (is_ai, evidence); evidence lists the matched tag(s) and/or
     phrase(s) (capped) so a bad call is auditable later.
     """
     evidence: List[str] = []
 
-    if author and author.strip().lower() in AI_CREATORS:
+    creators = AI_CREATORS if ai_creators is None else ai_creators
+    if author and author.strip().lower() in creators:
         evidence.append(f"creator:{author.strip().lower()}")
 
     tags = hive_tags or []

@@ -4,6 +4,7 @@ Handles all database operations for videos, subtitles, and tags
 """
 
 import logging
+import time
 from datetime import datetime, timedelta
 from typing import List, Dict, Any, Optional
 from pymongo import MongoClient, errors
@@ -30,6 +31,8 @@ class DatabaseManager:
         self.embed_collection = None
         self.subtitles_collection = None
         self.tags_collection = None
+        self._ai_creators_cache: Optional[set] = None
+        self._ai_creators_at = 0.0
 
         self._connect()
 
@@ -56,6 +59,9 @@ class DatabaseManager:
             self.blacklist_authors_collection = self.db[self.config.get('collection_blacklist_authors', 'subtitles-blacklist-authors')]
             self.priority_creators_collection = self.db[self.config.get('collection_priority_creators', 'subtitles-priority-creators')]
             self.hotwords_collection = self.db[self.config.get('collection_hotwords', 'subtitles-hotwords')]
+            # Creators whose every video is AI-generated (read by the AI-flag
+            # pass; managed from the curation admin panel).
+            self.ai_creators_collection = self.db[self.config.get('collection_ai_creators', 'subtitles-ai-creators')]
             # Cache of Hive post metadata. Owned by this project — we never write
             # to 3speak's own embed-video / videos collections.
             self.hive_meta_collection = self.db[self.config.get('collection_hive_meta', 'subtitles-hive-meta')]
@@ -273,6 +279,30 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error fetching priority creators: {e}")
             return set()
+
+    AI_CREATORS_TTL = 60  # seconds; admin edits apply within a minute
+
+    def get_ai_creators(self) -> Optional[set]:
+        """
+        Lowercased Hive usernames from `subtitles-ai-creators` (docs:
+        {author, reason, added_by, added_at}). Cached for AI_CREATORS_TTL so the
+        per-video AI-flag pass doesn't hit Mongo every time. On a read error it
+        keeps serving the last good list; returns None only if it has never
+        read one, so detect_ai_generated() falls back to its built-in seed set.
+        """
+        now = time.monotonic()
+        if self._ai_creators_cache is not None and now - self._ai_creators_at < self.AI_CREATORS_TTL:
+            return self._ai_creators_cache
+        try:
+            self._ai_creators_cache = {
+                d['author'].strip().lower()
+                for d in self.ai_creators_collection.find({}, {'author': 1, '_id': 0})
+                if d.get('author')
+            }
+            self._ai_creators_at = now
+        except Exception as e:
+            logger.error(f"Error fetching AI creators: {e}")
+        return self._ai_creators_cache
 
     def get_last_processed_video_date(self) -> Optional[datetime]:
         """
