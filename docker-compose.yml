@@ -33,9 +33,18 @@ services:
       - AUDIO_START_DATE=2025-11-01
       # When set to "owner/permlink", process only that one video (overrides start date)
       - PROCESS_ONLY=
+      # Match the thread pools (torch, CTranslate2/faster-whisper) to the CPU cap
+      # below; more threads than allowed CPUs just stalls on CFS throttling.
+      - OMP_NUM_THREADS=8
     restart: unless-stopped
     mem_limit: 16g
-    cpus: 16
+    # This box also runs live.3speak.tv (LiveKit/egress/ingress) and the Mongo
+    # primary. The 2026-11-04 live stress test measured ~19 of 24 cores for 10
+    # streams; a Whisper job at 16 cores on top of that starves live. So: cap at
+    # 8 cores, and low CPU weight (default 1024) so live, Mongo and the APIs win
+    # whenever the box is busy, while an idle box still runs jobs at full cap.
+    cpus: 8
+    cpu_shares: 256
 
   # One-shot re-tagging of already-processed videos. Behind the "tools" profile
   # so `docker compose up -d` never starts it; run it explicitly:
@@ -267,6 +276,8 @@ services:
     stop_grace_period: 60s
     mem_limit: 10g
     cpus: 8
+    # Low CPU weight, same reason as subtitle-generator: live + Mongo win when busy.
+    cpu_shares: 256
 
   # AI-generated content flag (TAXONOMY_V2.md's "AI-made" facet): backfills
   # `ai_generated_v2` for videos that already have v2 topic tags, since the
