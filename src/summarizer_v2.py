@@ -547,9 +547,12 @@ def summarize(client: anthropic.Anthropic, user_message: str) -> Tuple[Dict[str,
 
 # ── Inputs from what is already on disk / in Mongo ─────────────────────────
 
-# Whisper only transcribes in the base subtitle languages (config `languages`);
-# anything else is force-transcribed as English. Tracks in other languages
-# (premium ru/pt/ja/...) are always NLLB translations, never the original.
+# Until 2026-12 Whisper only transcribed in the base subtitle languages (config
+# `languages`) and force-transcribed anything else as English, so for videos
+# processed before then, tracks in other languages (premium ru/pt/ja/...) are
+# NLLB translations, never the original. Old videos are not reprocessed, so
+# this stays the rule for reading tracks back from disk; videos processed live
+# since then are summarised from the in-memory transcript, not from disk.
 TRANSCRIBE_LANGS = {'en', 'es', 'fr', 'de', 'hi'}
 
 

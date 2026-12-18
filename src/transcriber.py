@@ -6,8 +6,10 @@ Handles speech-to-text transcription using faster-whisper with batched inference
 import re
 import logging
 import subprocess
-from typing import List, Dict, Any, Optional
-from faster_whisper import WhisperModel, BatchedInferencePipeline
+from typing import List, Dict, Any, Optional, Tuple
+from faster_whisper import WhisperModel, BatchedInferencePipeline, decode_audio
+
+from translator import LANGUAGE_MAP
 
 logger = logging.getLogger(__name__)
 
@@ -75,21 +77,60 @@ class Transcriber:
             logger.warning(f"ffprobe check failed: {e}, assuming audio exists")
             return True
 
-    def transcribe(self, video_path: str, language: str = None,
-                   allowed_languages: set = None,
-                   hotwords: List[str] = None) -> tuple[List[Segment], str]:
+    def detect_language(self, audio, hint: Optional[str] = None) -> Tuple[str, float]:
         """
-        Transcribe video audio to text with timestamps
+        Spoken language of the audio.
+
+        Whisper is asked over several stretches of speech (VAD-filtered, so
+        intros of music or silence don't decide it), then cross-checked with
+        `hint`, the language of the title/description. Whisper alone is not
+        reliable enough: in tests large-v3 called an English chess video
+        Yoruba (0.86) and silent clips Norwegian. When Whisper is really unsure
+        and the hint is a real runner-up, the hint wins. It must not win more
+        easily: Indian creators often title Malayalam or Kannada videos in
+        English, and Whisper was right there at 0.85 with English at 0.04.
+        """
+        segments = self.config.get('language_detection_segments', 4)
+        threshold = self.config.get('language_detection_threshold', 0.5)
+        sure = self.config.get('language_confident_probability', 0.5)
+        hint_min = self.config.get('language_hint_min_probability', 0.1)
+        try:
+            lang, prob, all_probs = self.model.detect_language(
+                audio, vad_filter=True,
+                language_detection_segments=segments,
+                language_detection_threshold=threshold,
+            )
+        except Exception as e:
+            # e.g. VAD left nothing to look at
+            logger.warning(f"Language detection failed ({e}); using hint {hint or 'en'}")
+            return hint or 'en', 0.0
+        probs = dict(all_probs)
+        logger.info(f"Whisper language: {lang} ({prob:.2f})"
+                    + (f", metadata says {hint} ({probs.get(hint, 0):.2f})" if hint else ""))
+        if hint and hint != lang and prob < sure and probs.get(hint, 0) >= hint_min:
+            logger.info(f"Using metadata language {hint} over unsure Whisper guess {lang}")
+            return hint, probs.get(hint, 0)
+        return lang, prob
+
+    def transcribe(self, video_path: str, language: str = None,
+                   hint_language: Optional[str] = None,
+                   hotwords: List[str] = None) -> Tuple[List[Segment], str, str]:
+        """
+        Transcribe video audio to text with timestamps, in whatever language is spoken.
 
         Args:
             video_path: Path to video file
-            language: Force transcription in this language (ISO 639-1), or None for auto-detect
-            allowed_languages: Set of configured language codes; if detected language
-                               is not in this set, re-run forced as English
+            language: Force this spoken language (ISO 639-1), or None to detect it
+            hint_language: Language of the title/description, used to settle an
+                           unsure detection (see detect_language)
             hotwords: Platform-specific words to prime the model with
 
         Returns:
-            Tuple of (list of segments, detected language)
+            (segments, track_language, spoken_language). track_language is the
+            language of the segment text: the spoken language, or 'en' when the
+            spoken one is in `translate_to_english` (Whisper can't write it well)
+            or has no NLLB code (nothing could translate it onward); then Whisper
+            translates the speech to English itself.
 
         Raises:
             NoAudioError: If the video has no audio stream
@@ -100,88 +141,77 @@ class Transcriber:
             raise NoAudioError(f"No audio stream found in {video_path}")
 
         try:
-            logger.info(f"Starting transcription: {video_path}"
-                        + (f" (forced language: {language})" if language else ""))
+            audio = decode_audio(video_path)
+            spoken = language or self.detect_language(audio, hint_language)[0]
 
-            beam_size = self.config.get('beam_size', 3)
-            batch_size = self.config.get('batch_size', 16)
+            translate_set = set(self.config.get('translate_to_english') or [])
+            if spoken != 'en' and (spoken in translate_set or spoken not in LANGUAGE_MAP):
+                task, track = 'translate', 'en'
+            else:
+                task, track = 'transcribe', spoken
+            logger.info(f"Starting transcription: {video_path} (spoken {spoken}"
+                        + (", Whisper translates to English" if task == 'translate' else "") + ")")
 
             transcribe_kwargs = dict(
-                beam_size=beam_size,
-                batch_size=batch_size,
+                language=spoken,
+                task=task,
+                beam_size=self.config.get('beam_size', 3),
+                batch_size=self.config.get('batch_size', 16),
                 word_timestamps=True,
             )
-            if language:
-                transcribe_kwargs['language'] = language
 
-            # Prime model with platform-specific vocabulary
-            if hotwords:
-                transcribe_kwargs['initial_prompt'] = ', '.join(hotwords)
+            # Prime model with platform-specific vocabulary, for English speech
+            # only. large-v3 copies the prompt back as the transcript ("3Speak,
+            # HBD, SPK, Hive Engine, ...") over music and over speech it
+            # translates, and in front of other languages it pulls the decoder
+            # into English.
+            # Not as initial_prompt too: with both, large-v3 wrote "3Speak, 3Speak,
+            # 3Speak" over an English video's intro music.
+            if hotwords and spoken == 'en':
                 transcribe_kwargs['hotwords'] = ', '.join(hotwords)
                 logger.info(f"Using {len(hotwords)} hotwords for transcription")
 
-            segments_iterator, info = self.pipeline.transcribe(
-                video_path, **transcribe_kwargs
-            )
-
-            detected_language = language or info.language
-            logger.info(f"Detected language: {detected_language}"
-                        f" (probability: {info.language_probability:.2f})")
-
-            # If detected language isn't in our config, restart as English
-            if not language and allowed_languages and detected_language not in allowed_languages:
-                logger.warning(f"Detected '{detected_language}' not in config, re-transcribing as English")
-                return self.transcribe(video_path, language='en', hotwords=hotwords)
-
-            # Collect raw segments, then split long ones using word timestamps
-            max_words = self.config.get('max_words_per_segment', 8)
-            segments = []
-            for segment in segments_iterator:
-                words = segment.words if segment.words else []
-                if len(words) > max_words:
-                    segments.extend(self._split_segment(words, max_words))
-                else:
-                    segments.append(Segment(
-                        start=segment.start,
-                        end=segment.end,
-                        text=segment.text,
-                    ))
+            segments = self._run(audio, transcribe_kwargs)
 
             # If VAD removed all audio, retry with a more permissive VAD threshold
             # (covers quiet/background speech that the default 0.5 threshold rejected)
-            if not segments and transcribe_kwargs.get('vad_filter', True) is not False:
+            if not segments:
                 logger.warning("VAD produced 0 segments, retrying with permissive VAD threshold...")
                 transcribe_kwargs['vad_parameters'] = dict(
                     threshold=0.1,
                     min_speech_duration_ms=100,
                     min_silence_duration_ms=500,
                 )
-                segments_iterator, info = self.pipeline.transcribe(
-                    video_path, **transcribe_kwargs
-                )
-                detected_language = language or info.language
-                for segment in segments_iterator:
-                    words = segment.words if segment.words else []
-                    if len(words) > max_words:
-                        segments.extend(self._split_segment(words, max_words))
-                    else:
-                        segments.append(Segment(
-                            start=segment.start,
-                            end=segment.end,
-                            text=segment.text,
-                        ))
+                segments = self._run(audio, transcribe_kwargs)
 
             if not segments:
                 raise NoSpeechError(f"No speech detected in {video_path}")
 
             logger.info(f"Transcription complete: {len(segments)} segments")
-            return segments, detected_language
+            return segments, track, spoken
 
         except (NoAudioError, NoSpeechError):
             raise
         except Exception as e:
             logger.error(f"Transcription failed: {e}")
             raise
+
+    def _run(self, audio, transcribe_kwargs: dict) -> List[Segment]:
+        """One Whisper pass; long segments are split using word timestamps."""
+        max_words = self.config.get('max_words_per_segment', 8)
+        segments_iterator, _info = self.pipeline.transcribe(audio, **transcribe_kwargs)
+        segments = []
+        for segment in segments_iterator:
+            words = segment.words if segment.words else []
+            if len(words) > max_words:
+                segments.extend(self._split_segment(words, max_words))
+            else:
+                segments.append(Segment(
+                    start=segment.start,
+                    end=segment.end,
+                    text=segment.text,
+                ))
+        return segments
 
     @staticmethod
     def _split_segment(words, max_words: int) -> List['Segment']:
