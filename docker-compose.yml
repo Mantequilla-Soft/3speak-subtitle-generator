@@ -33,9 +33,24 @@ services:
       - AUDIO_START_DATE=2025-11-01
       # When set to "owner/permlink", process only that one video (overrides start date)
       - PROCESS_ONLY=
+      # Match the thread pools (torch, CTranslate2/faster-whisper) to the CPU cap
+      # below; more threads than allowed CPUs just stalls on CFS throttling.
+      - OMP_NUM_THREADS=8
+      # Summaries v2 (Claude) instead of BART — see src/summarizer_v2.py.
+      # Key and switch live in ./.env (gitignored).
+      - SUMMARY_V2_ENABLED=${SUMMARY_V2_ENABLED:-false}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - SUMMARY_V2_MODEL=${SUMMARY_V2_MODEL:-claude-sonnet-5-5}
+      - SUMMARY_V2_EFFORT=${SUMMARY_V2_EFFORT:-medium}
     restart: unless-stopped
     mem_limit: 16g
-    cpus: 16
+    # This box also runs live.3speak.tv (LiveKit/egress/ingress) and the Mongo
+    # primary. The 2026-11-04 live stress test measured ~19 of 24 cores for 10
+    # streams; a Whisper job at 16 cores on top of that starves live. So: cap at
+    # 8 cores, and low CPU weight (default 1024) so live, Mongo and the APIs win
+    # whenever the box is busy, while an idle box still runs jobs at full cap.
+    cpus: 8
+    cpu_shares: 256
 
   # One-shot re-tagging of already-processed videos. Behind the "tools" profile
   # so `docker compose up -d` never starts it; run it explicitly:
@@ -267,6 +282,8 @@ services:
     stop_grace_period: 60s
     mem_limit: 10g
     cpus: 8
+    # Low CPU weight, same reason as subtitle-generator: live + Mongo win when busy.
+    cpu_shares: 256
 
   # AI-generated content flag (TAXONOMY_V2.md's "AI-made" facet): backfills
   # `ai_generated_v2` for videos that already have v2 topic tags, since the
@@ -292,3 +309,77 @@ services:
     stop_grace_period: 30s
     mem_limit: 1g
     cpus: 2
+
+  # Summaries v2 (Claude Sonnet 5.5) backfill + tools — see src/summarize_v2.py.
+  # Secrets come from ./.env (gitignored): ANTHROPIC_API_KEY, MEILI_MASTER_KEY.
+  #
+  #   docker compose --profile tools run --rm summary-v2 sample --n 50
+  #   docker compose --profile tools run --rm summary-v2 submit
+  #   docker compose --profile tools run --rm summary-v2 collect --wait
+  #   docker compose --profile tools run --rm summary-v2 status
+  #   docker compose --profile tools run -d --name summary-promote summary-v2 promote
+  summary-v2:
+    build: .
+    container_name: 3speak-summary-v2
+    profiles: ["tools"]
+    network_mode: host
+    volumes:
+      - ./config.yaml:/app/config.yaml
+      - ./src:/app/src
+      - ./temp:/app/temp
+      # rw: `promote` rewrites <permlink>.meta.json
+      - ./subtitles:/app/subtitles
+    environment:
+      - PYTHONUNBUFFERED=1
+      - REMOTE_PIN_URL=http://65.21.201.94:5002/api/v0/pin/add
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - SUMMARY_V2_MODEL=${SUMMARY_V2_MODEL:-claude-sonnet-5-5}
+      - SUMMARY_V2_EFFORT=${SUMMARY_V2_EFFORT:-medium}
+    entrypoint: ["python", "-u", "src/summarize_v2.py"]
+    restart: "no"
+    mem_limit: 2g
+    cpus: 2
+
+  # Search index over the v2 summaries. Bound to localhost only; anything
+  # public goes through an API with a search-only key, never the master key.
+  meilisearch:
+    image: getmeili/meilisearch:v1.59.0
+    container_name: 3speak-meilisearch
+    ports:
+      - "127.0.0.1:7700:7700"
+    volumes:
+      - ./meili_data:/meili_data
+    environment:
+      - MEILI_ENV=production
+      - MEILI_MASTER_KEY=${MEILI_MASTER_KEY:-}
+      - MEILI_NO_ANALYTICS=true
+    # Shared with the subtitle-api container (3speak-translator stack), which
+    # reaches it as http://3speak-meilisearch:7700 with a search-only key.
+    networks:
+      - search
+    restart: unless-stopped
+    mem_limit: 2g
+    cpus: 2
+
+  # Keeps the Meilisearch index in step with subtitles-summaries (Mongo).
+  search-sync:
+    build: .
+    container_name: 3speak-search-sync
+    network_mode: host
+    depends_on:
+      - meilisearch
+    volumes:
+      - ./config.yaml:/app/config.yaml
+      - ./src:/app/src
+    environment:
+      - PYTHONUNBUFFERED=1
+      - MEILI_URL=http://127.0.0.1:7700
+      - MEILI_MASTER_KEY=${MEILI_MASTER_KEY:-}
+    command: ["python", "-u", "src/search_sync.py", "--watch", "60"]
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1
+
+networks:
+  search:
+    name: 3speak-search

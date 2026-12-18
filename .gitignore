@@ -50,3 +50,6 @@ config.yaml
 
 # Debug scripts
 debug_*.py
+
+# Meilisearch data
+meili_data/

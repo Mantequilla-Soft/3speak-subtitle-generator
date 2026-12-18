@@ -15,11 +15,12 @@ from typing import Dict, Any, List
 from db_manager import DatabaseManager
 from ipfs_fetcher import IPFSFetcher
 from transcriber import Transcriber, NoAudioError, NoSpeechError
-from translator import Translator
+from translator import Translator, LANGUAGE_MAP
 from tagger import ContentTagger
 from tag_live_v2 import tag_video_v2
 from subtitle_generator import SubtitleGenerator
 from summarizer import Summarizer
+import summarizer_v2
 from hive_client import (
     fetch_hive_post, fetch_hive_title, fetch_incubation_post,
     parse_embed_url, filename_to_title, is_generic_title,
@@ -56,7 +57,17 @@ class SubtitleService:
         self.translator = Translator(self.config)
         self.tagger = ContentTagger(self.config)
         self.subtitle_gen = SubtitleGenerator(self.config)
-        self.summarizer = Summarizer(self.config)
+        # Summaries v2 (Claude) replace BART when enabled; BART is then never
+        # loaded, saving ~1.6GB of RAM.
+        self.summary_v2_enabled = summarizer_v2.enabled()
+        if self.summary_v2_enabled:
+            self.summary_client = summarizer_v2.make_client()
+            summarizer_v2.ensure_indexes(self.db)
+            self.summarizer = None
+            logger.info(f"Summaries: v2 ({summarizer_v2.model_name()}, "
+                        f"prompt {summarizer_v2.PROMPT_VERSION})")
+        else:
+            self.summarizer = Summarizer(self.config)
 
         # Get language list with duration thresholds
         self.language_configs = self.config['languages']
@@ -181,6 +192,51 @@ class SubtitleService:
 
         return meta
 
+    def _summarize_v2(self, video: Dict[str, Any], video_type: str, author: str,
+                      permlink: str, metadata: Dict[str, Any], transcript: str,
+                      detected_language: str, duration_min: float,
+                      translated: bool = False) -> str:
+        """
+        Claude summary for one video (see summarizer_v2.py). Returns the English
+        detailed summary, or '' on failure — a failed summary never fails the
+        video. The English text is also written to the legacy `summary_en`
+        field so /meta and meta.json serve it.
+        """
+        try:
+            existing = summarizer_v2.summaries_collection(self.db).find_one(
+                {'author': author, 'permlink': permlink,
+                 'prompt_version': summarizer_v2.PROMPT_VERSION},
+                {'summary.en': 1, '_id': 0},
+            )
+            if existing:
+                logger.info("  v2 summary already present")
+                return existing['summary']['en']['detailed']
+
+            message = summarizer_v2.build_user_message(
+                metadata, transcript, detected_language, translated, duration_min)
+            words = summarizer_v2.word_count(transcript)
+            summary, usage, model = summarizer_v2.summarize(self.summary_client, message)
+            text = summary['en']['detailed']
+            logger.info(f"  Summary ({model}, {summary['language']}, "
+                        f"{summary['content_kind']}): {text[:160]}{'...' if len(text) > 160 else ''}")
+            if self.enable_mongo_write:
+                summarizer_v2.save_summary(
+                    self.db, author=author, permlink=permlink, video_type=video_type,
+                    video=video, meta=metadata, summary=summary, usage=usage,
+                    model=model, transcript_words=words,
+                    transcript_lang=detected_language, source='live',
+                )
+                self.db.save_summary(author, permlink, text, video_type=video_type)
+            return text
+        except Exception as e:
+            logger.error(f"  v2 summary failed: {e}")
+            if self.enable_mongo_write:
+                try:
+                    summarizer_v2.save_failure(self.db, author, permlink, str(e))
+                except Exception:
+                    pass
+            return ''
+
     def process_video(self, video: Dict[str, Any], is_premium: bool = False) -> bool:
         """
         Process a single video: transcribe, translate, tag, and save
@@ -237,13 +293,18 @@ class SubtitleService:
                 logger.error("Failed to download video")
                 return False
 
-            # Step 2: Transcribe (auto-falls back to English if detected language not in config)
+            # Step 2: Transcribe in the spoken language, whichever it is. The
+            # title/description language settles an unsure Whisper detection.
             logger.info("Step 2/6: Transcribing audio...")
-            configured_codes = {lang['code'] for lang in self.language_configs}
+            metadata = self._video_metadata(video)
             hotwords = self.db.get_hotwords()
             start_time = time.time()
-            segments, detected_language = self.transcriber.transcribe(
-                video_path, allowed_languages=configured_codes, hotwords=hotwords
+            # detected_language: language of the transcript text (the source for
+            # every translation). spoken_language differs only when Whisper had to
+            # translate the speech to English (see Transcriber.transcribe).
+            segments, detected_language, spoken_language = self.transcriber.transcribe(
+                video_path, hint_language=summarizer_v2.guess_language(metadata),
+                hotwords=hotwords,
             )
             transcription_time = time.time() - start_time
             logger.info(f"Transcription completed in {transcription_time:.1f}s")
@@ -277,7 +338,21 @@ class SubtitleService:
             summary_en = existing_doc.get('summary_en') or ''
             english_text = full_transcript if detected_language == 'en' else ''
 
-            if not summary_en:
+            if self.summary_v2_enabled:
+                summary_en = self._summarize_v2(
+                    video, video_type, author, permlink, metadata,
+                    summarizer_v2.timestamped_text(summarizer_v2.segment_cues(segments)),
+                    detected_language, video_duration_min,
+                    translated=spoken_language != detected_language,
+                ) or summary_en
+                # Tagging still needs English text when there is no summary.
+                if not summary_en and detected_language != 'en':
+                    try:
+                        english_text = self.translator.translate_long_text(
+                            full_transcript, detected_language, 'en')
+                    except Exception as e:
+                        logger.error(f"  Transcript translation failed: {e}")
+            elif not summary_en:
                 try:
                     # bart-large-cnn is English-only. For non-English source,
                     # translate the transcript to English first via NLLB.
@@ -301,7 +376,6 @@ class SubtitleService:
 
             # Step 4: Tags, from the author's Hive metadata plus the English content.
             logger.info("Step 4/6: Analyzing content and generating tags...")
-            metadata = self._video_metadata(video)
             tag_result = self.tagger.generate_tags(
                 full_transcript,
                 segments,
@@ -314,7 +388,7 @@ class SubtitleService:
                     scores=tag_result['scores'],
                     evidence=tag_result['evidence'],
                     model=tag_result['model'],
-                    source_lang=detected_language,
+                    source_lang=spoken_language,
                 )
 
                 # v2 faceted tags -> the parallel *_v2 fields (see TAXONOMY_V2.md).
@@ -340,13 +414,18 @@ class SubtitleService:
                     if title:
                         all_title_codes = [l['code'] for l in self.language_configs] + \
                                           [l['code'] for l in self.premium_language_configs]
+                        # The title's own language when it can be told, else the
+                        # spoken one (not the transcript track, which is English
+                        # when Whisper translated the speech).
+                        title_lang = summarizer_v2.guess_language({'title': title}) \
+                            or (spoken_language if spoken_language in LANGUAGE_MAP else 'en')
                         translations = {}
                         for tgt in all_title_codes:
-                            if tgt == detected_language:
+                            if tgt == title_lang:
                                 translations[tgt] = title
                             else:
                                 translations[tgt] = self.translator.translate_text(
-                                    title, detected_language, tgt
+                                    title, title_lang, tgt
                                 )
                         if self.enable_mongo_write:
                             self.db.save_title_translations(
@@ -366,13 +445,21 @@ class SubtitleService:
                 ) or {}
                 summary_en = meta_doc.get('summary_en')
                 title_translations = meta_doc.get('title_translations')
+                analysis_doc = (summarizer_v2.find_summary(self.db, author, permlink)
+                                if self.summary_v2_enabled else None)
                 if summary_en or title_translations:
                     hive_pl = video.get('hive_permlink') if video_type in ('embed', 'audio') else None
                     meta_path = self.subtitle_gen.create_meta_path(author, permlink)
                     self.subtitle_gen.write_meta(
                         author, permlink, summary_en, title_translations,
                         hive_permlink=hive_pl,
+                        analysis=summarizer_v2.public_view(analysis_doc) if analysis_doc else None,
                     )
+                    if analysis_doc and self.enable_mongo_write:
+                        # Already published here; `summarize_v2.py promote` can skip it.
+                        self.db.subtitles_collection.update_one(
+                            {'author': author, 'permlink': permlink},
+                            {'$set': {'summary_promoted': analysis_doc.get('prompt_version')}})
                     if self.enable_ipfs_pin:
                         meta_cid = self.ipfs_fetcher.add_to_ipfs(meta_path)
                         if meta_cid and self.enable_remote_pin:
@@ -407,6 +494,13 @@ class SubtitleService:
             if existing:
                 eligible_languages = [l for l in eligible_languages if l not in existing]
                 logger.info(f"Already processed: {', '.join(existing)}")
+
+            # Always keep the original-language track, also for languages
+            # outside the configured list (it costs no translation).
+            if (detected_language not in eligible_languages
+                    and detected_language not in (existing or [])):
+                eligible_languages.insert(0, detected_language)
+                logger.info(f"Adding source-language track: {detected_language}")
 
             if not eligible_languages:
                 logger.info(f"All languages already processed for {author}/{permlink}, skipping")

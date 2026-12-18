@@ -24,9 +24,27 @@ ipfs:
 # Model Configuration
 models:
   whisper:
-    model_size: "medium"  # tiny, base, small, medium, large-v3
+    # large-v3: the multilingual model. Not distil-large-v3 (English-only: it
+    # labels every video `en`) nor large-v3-turbo (misdetects, no translate task).
+    model_size: "large-v3"
     device: "cpu"
     compute_type: "int8"  # int8 for CPU efficiency
+    beam_size: 3
+    batch_size: 16
+    max_words_per_segment: 8
+    # Language detection: Whisper looks at up to this many 30 s stretches of
+    # speech, stopping at the first one above the threshold.
+    language_detection_segments: 4
+    language_detection_threshold: 0.5
+    # Below this confidence, the title/description language wins if Whisper
+    # gives it at least language_hint_min_probability.
+    language_confident_probability: 0.5
+    language_hint_min_probability: 0.1
+    # Spoken languages Whisper understands but can't write well: it translates
+    # them to English and the other tracks are translated from that.
+    # ml, kn and bn verified (2026-12: bn "transcripts" came out mostly English);
+    # ta, te, mr are the same class, assumed alike.
+    translate_to_english: ["ml", "ta", "te", "mr", "kn", "bn"]
 
   translation:
     model: "facebook/nllb-200-distilled-600M"

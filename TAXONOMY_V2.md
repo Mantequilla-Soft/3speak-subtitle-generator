@@ -198,7 +198,7 @@ into "no transcript to classify" vs "had a transcript, still failed".
 *Was the video itself made with AI?* Metadata-only, no model — same cheap
 side-channel shape as duration/flags above. Three signals, checked in order:
 
-0. the creator is on the AI-only list (`AI_CREATORS` in `tag_taxonomy_v2.py`)
+0. the creator is on the AI-only list (Mongo `subtitles-ai-creators`, managed via the "AI Creator" checkbox on admin `/creators`; `AI_CREATORS` in `tag_taxonomy_v2.py` is only the fallback)
    — every video of theirs is flagged, evidence `creator:<name>`.
 1. author's own Hive tags naming an AI tool/label (`ai`, `aiart`, `aivideo`,
    `midjourney`, `sunoai`, ...) — see `AI_HIVE_TAGS` in `tag_taxonomy_v2.py`.

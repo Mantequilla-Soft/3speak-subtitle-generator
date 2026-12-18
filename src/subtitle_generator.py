@@ -170,7 +170,8 @@ class SubtitleGenerator:
 
     def write_meta(self, author: str, permlink: str,
                    summary_en: Optional[str], title_translations: Optional[Dict[str, str]],
-                   hive_permlink: Optional[str] = None) -> bool:
+                   hive_permlink: Optional[str] = None,
+                   analysis: Optional[Dict[str, Any]] = None) -> bool:
         """
         Write a .meta.json containing the saved summary + title translations.
         If `hive_permlink` is provided and differs from `permlink`, also create a
@@ -185,6 +186,9 @@ class SubtitleGenerator:
             payload['summary_en'] = summary_en
         if title_translations:
             payload['title_translations'] = title_translations
+        if analysis:
+            # Public part of the Claude analysis (summarizer_v2.public_view).
+            payload['analysis'] = analysis
         try:
             with open(meta_path, 'w', encoding='utf-8') as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)

@@ -166,7 +166,7 @@ def process_one(db, args, vdoc, stats):
     meta = normalize_video_metadata(vdoc)
     meta = _enrich_meta(db, vdoc, meta)
     is_ai, evidence = v2.detect_ai_generated(meta['hive_tags'], meta['title'], meta['body'],
-                                           author=owner)
+                                           author=owner, ai_creators=db.get_ai_creators())
 
     # _enrich_meta already tried a Hive-post + incubation fetch, so blank
     # metadata here usually means there's genuinely nothing to find (not a
