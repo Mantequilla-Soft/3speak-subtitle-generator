@@ -33,6 +33,8 @@ class DatabaseManager:
         self.tags_collection = None
         self._ai_creators_cache: Optional[set] = None
         self._ai_creators_at = 0.0
+        self._not_ai_creators_cache: Optional[set] = None
+        self._not_ai_creators_at = 0.0
 
         self._connect()
 
@@ -62,6 +64,8 @@ class DatabaseManager:
             # Creators whose every video is AI-generated (read by the AI-flag
             # pass; managed from the curation admin panel).
             self.ai_creators_collection = self.db[self.config.get('collection_ai_creators', 'subtitles-ai-creators')]
+            # Creators whose videos are never AI ("Not AI" override, same panel).
+            self.not_ai_creators_collection = self.db[self.config.get('collection_not_ai_creators', 'subtitles-not-ai-creators')]
             # Cache of Hive post metadata. Owned by this project — we never write
             # to 3speak's own embed-video / videos collections.
             self.hive_meta_collection = self.db[self.config.get('collection_hive_meta', 'subtitles-hive-meta')]
@@ -303,6 +307,27 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error fetching AI creators: {e}")
         return self._ai_creators_cache
+
+    def get_not_ai_creators(self) -> set:
+        """
+        Lowercased Hive usernames from `subtitles-not-ai-creators` — the admin
+        "Not AI" override; detect_ai_generated() returns False for all of their
+        videos. Same AI_CREATORS_TTL cache as get_ai_creators(); on a read error
+        keeps the last good list (empty if it never read one).
+        """
+        now = time.monotonic()
+        if self._not_ai_creators_cache is not None and now - self._not_ai_creators_at < self.AI_CREATORS_TTL:
+            return self._not_ai_creators_cache
+        try:
+            self._not_ai_creators_cache = {
+                d['author'].strip().lower()
+                for d in self.not_ai_creators_collection.find({}, {'author': 1, '_id': 0})
+                if d.get('author')
+            }
+            self._not_ai_creators_at = now
+        except Exception as e:
+            logger.error(f"Error fetching not-AI creators: {e}")
+        return self._not_ai_creators_cache or set()
 
     def get_last_processed_video_date(self) -> Optional[datetime]:
         """

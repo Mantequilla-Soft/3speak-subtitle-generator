@@ -585,15 +585,25 @@ _CUE_WINDOW = 60
 
 def detect_ai_generated(hive_tags: Any, title: str = '', body: str = '',
                         author: str = '',
-                        ai_creators: Optional[Iterable[str]] = None) -> Tuple[bool, List[str]]:
+                        ai_creators: Optional[Iterable[str]] = None,
+                        not_ai_creators: Optional[Iterable[str]] = None) -> Tuple[bool, List[str]]:
     """
     Best-effort "was this AI-made" flag from metadata alone — no transcript,
     no model. Checked in order: the creator (`ai_creators`, falling back to
     AI_CREATORS when None), the author's Hive
     tags, then title/description text. Returns (is_ai, evidence); evidence lists the matched tag(s) and/or
     phrase(s) (capped) so a bad call is auditable later.
+
+    `not_ai_creators` (the admin panel's "Not AI" checkbox,
+    `subtitles-not-ai-creators`) overrides everything: such a creator's videos
+    are always (False, ["not-ai-creator:<name>"]) — the evidence marker lets the
+    admin panel find and release them when the box is unchecked.
     """
     evidence: List[str] = []
+
+    who = (author or '').strip().lower()
+    if who and not_ai_creators and who in not_ai_creators:
+        return False, [f"not-ai-creator:{who}"]
 
     creators = AI_CREATORS if ai_creators is None else ai_creators
     if author and author.strip().lower() in creators:

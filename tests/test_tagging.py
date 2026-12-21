@@ -434,5 +434,28 @@ class TestConfigConsistency(unittest.TestCase):
         self.assertEqual(overlap, set(), f"tags both dropped and mapped: {overlap}")
 
 
+
+class NotAiCreatorOverride(unittest.TestCase):
+    """The admin "Not AI" list forces detect_ai_generated() to False."""
+
+    def setUp(self):
+        import tag_taxonomy_v2
+        self.detect = tag_taxonomy_v2.detect_ai_generated
+
+    def test_overrides_tags_text_and_ai_creator_list(self):
+        self.assertEqual(
+            self.detect(['aiart'], 'AI generated video', '', author=' Bob ',
+                        ai_creators={'bob'}, not_ai_creators={'bob'}),
+            (False, ['not-ai-creator:bob']))
+
+    def test_other_authors_still_detected(self):
+        is_ai, _ = self.detect(['aiart'], '', '', author='alice', not_ai_creators={'bob'})
+        self.assertTrue(is_ai)
+
+    def test_no_list_means_no_override(self):
+        is_ai, _ = self.detect(['aiart'], '', '', author='bob', not_ai_creators=None)
+        self.assertTrue(is_ai)
+
+
 if __name__ == '__main__':
     unittest.main()
