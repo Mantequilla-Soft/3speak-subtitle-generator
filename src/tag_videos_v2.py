@@ -445,7 +445,8 @@ def _write_ai_flag(db, args, owner, permlink, meta):
         return False
     is_ai, ai_evidence = v2.detect_ai_generated(
         meta['hive_tags'], meta['title'], meta['body'], author=owner,
-        ai_creators=db.get_ai_creators())
+        ai_creators=db.get_ai_creators(),
+        not_ai_creators=db.get_not_ai_creators())
     has_metadata = bool(meta['title'] or meta['body'] or meta['hive_tags'])
     if not is_ai and not has_metadata:
         return False
