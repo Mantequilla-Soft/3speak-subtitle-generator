@@ -21,6 +21,13 @@ ipfs:
   ffmpeg_timeout: 3600  # seconds total for HLS downloads via ffmpeg (1 hour)
   api_url: "http://host.docker.internal:5001"  # host IPFS daemon API
 
+# The author's own subtitles (written in the uploader, see src/author_subtitles.py):
+# the file is read from the IPFS node above first, then from these URLs, then
+# from the gateways. {cid} is replaced. Optional: this is the default.
+author_subtitles:
+  fetch_urls:
+    - "https://checker.3speak.tv/subtitle-proxy/{cid}"
+
 # Model Configuration
 models:
   whisper:
