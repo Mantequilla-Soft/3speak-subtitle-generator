@@ -26,6 +26,10 @@ from hive_client import (
     parse_embed_url, filename_to_title, is_generic_title,
 )
 from video_meta import hive_reference, merge_hive_post, normalize_video_metadata
+from author_subtitles import (
+    ROW_FIELDS as AUTHOR_ROW_FIELDS, fetch_srt, fetch_urls_from_config, for_translation,
+    parse_srt, pick_source, plan_languages, protected_languages,
+)
 
 # Configure logging
 logging.basicConfig(
@@ -103,6 +107,8 @@ class SubtitleService:
         )
 
         self.max_retries = self.config.get('processing', {}).get('max_retries', 3)
+        # Where the author's own subtitle file is read from (author_subtitles.py)
+        self.author_fetch_urls = fetch_urls_from_config(self.config)
 
         logger.info(f"ENABLE_LOCAL_SAVE={self.enable_local_save}  "
                     f"ENABLE_IPFS_PIN={self.enable_ipfs_pin}  "
@@ -273,6 +279,14 @@ class SubtitleService:
             if not cid and not hls_cid:
                 logger.warning(f"Video {author}/{permlink} has no CID, skipping")
                 return False
+
+            # Processed before, and the author has saved their own subtitles since
+            # (the checker queues the video then): only the translations are made
+            # again, from the author's lines. No download, no transcription.
+            rows = self._video_rows(author, permlink, video, video_type)
+            if rows[0].get('processing_seconds') is not None and pick_source(rows):
+                return self._author_only_pass(author, permlink, video, video_type, rows,
+                                              is_premium, cid or hls_cid)
 
             logger.info(f"\n{'=' * 80}")
             logger.info(f"Processing: {author}/{permlink} [{video_type}]")
@@ -475,19 +489,19 @@ class SubtitleService:
             except Exception as e:
                 logger.warning(f"  Could not pin meta.json: {e}")
 
-            active_lang_configs = list(self.language_configs)
-            if is_premium and self.premium_language_configs:
-                active_lang_configs += self.premium_language_configs
-                logger.info(f"Premium user — adding {len(self.premium_language_configs)} extra languages")
+            all_targets = self._target_languages(is_premium, video_duration_min)
 
-            eligible_languages = [
-                lang['code'] for lang in active_lang_configs
-                if lang.get('max_duration', 0) == 0
-                or video_duration_min <= lang.get('max_duration', 0)
-            ]
-            skipped = len(active_lang_configs) - len(eligible_languages)
-            if skipped:
-                logger.info(f"Skipping {skipped} languages (video too long)")
+            # The author wrote this video's subtitles themselves: every language is
+            # translated from their lines, with their timing (author_subtitles.py),
+            # not from the transcript. Read now, not at the start: they may have
+            # saved them while the video was transcribed.
+            author_source = self._load_author_source(author, permlink, video, video_type)
+            covered = set()
+            if author_source:
+                self._translate_author_source(author, permlink, video, video_type,
+                                              author_source, all_targets, cid or hls_cid)
+                covered = set(all_targets) | {author_source['lang']}
+            eligible_languages = [] if author_source else list(all_targets)
 
             # Skip languages that already have subtitles in MongoDB
             existing = self.db.get_existing_subtitle_languages(author, permlink)
@@ -496,15 +510,23 @@ class SubtitleService:
                 logger.info(f"Already processed: {', '.join(existing)}")
 
             # Always keep the original-language track, also for languages
-            # outside the configured list (it costs no translation).
+            # outside the configured list (it costs no translation). With the
+            # author's lines only where those did not make one.
             if (detected_language not in eligible_languages
-                    and detected_language not in (existing or [])):
+                    and detected_language not in (existing or [])
+                    and detected_language not in covered):
                 eligible_languages.insert(0, detected_language)
                 logger.info(f"Adding source-language track: {detected_language}")
 
             if not eligible_languages:
                 logger.info(f"All languages already processed for {author}/{permlink}, skipping")
                 self.ipfs_fetcher.cleanup_video(video_path)
+                if author_source and self.enable_mongo_write:
+                    # Marks the video as processed: a later edit of the author's
+                    # lines then queues a translation-only pass.
+                    self.db.save_processing_time(
+                        author, permlink, round(time.time() - video_start),
+                        video_duration_seconds=round(segments[-1].end) if segments else 0)
                 return True
 
             logger.info(f"Step 5/6: Generating subtitles for {len(eligible_languages)} languages: {', '.join(eligible_languages)}")
@@ -526,73 +548,21 @@ class SubtitleService:
                             lang_code
                         )
 
-                    # Generate SRT file
-                    subtitle_path = self.subtitle_gen.create_subtitle_path(
-                        author, permlink, lang_code
-                    )
-
-                    success = self.subtitle_gen.generate_srt(
-                        translated_segments,
-                        subtitle_path
-                    )
-
-                    if success:
-                        # Validate SRT format
-                        self.subtitle_gen.validate_srt(subtitle_path)
-
-                        # Add to IPFS and pin
-                        subtitle_cid = None
-                        remote_ok = None
-                        if self.enable_ipfs_pin:
-                            subtitle_cid = self.ipfs_fetcher.add_to_ipfs(subtitle_path)
-                            if subtitle_cid and self.enable_remote_pin:
-                                remote_ok = self.ipfs_fetcher.pin_remote(
-                                    subtitle_cid, self.remote_pin_url, subtitle_path)
-
-                        # Save to MongoDB
-                        if self.enable_mongo_write and subtitle_cid:
-                            self.db.save_subtitle(
-                                author, permlink, cid or hls_cid, lang_code, subtitle_cid,
-                                video_type=video_type,
-                                video_created_at=video.get('created') or video.get('createdAt'),
-                            )
-                            # Track pin outcome so a retry job can re-pin what the
-                            # (currently flaky) remote pin endpoint dropped.
-                            if remote_ok is not None:
-                                self.db.record_remote_pin(
-                                    author, permlink, lang_code, subtitle_cid,
-                                    remote_ok, video_type=video_type)
-
-                        # For embed videos cross-posted to Hive, mirror the file
-                        # under hive_permlink so URLs like /subtitles/<owner>/3speak-<ts>.<lang>.srt resolve.
-                        if self.enable_local_save and video_type in ('embed', 'audio'):
-                            hive_permlink = video.get('hive_permlink')
-                            if hive_permlink and hive_permlink != permlink:
-                                alias_path = self.subtitle_gen.create_subtitle_path(
-                                    author, hive_permlink, lang_code
-                                )
-                                try:
-                                    if os.path.lexists(alias_path):
-                                        os.remove(alias_path)
-                                    os.symlink(os.path.basename(subtitle_path), alias_path)
-                                except OSError as e:
-                                    logger.warning(f"  Could not create hive_permlink alias: {e}")
-
-                        # Remove local file if local save is disabled
-                        if not self.enable_local_save:
-                            try:
-                                os.remove(subtitle_path)
-                            except OSError:
-                                pass
-
-                        logger.info(f"  ✓ {lang_code} subtitle saved"
-                                    + (f" (IPFS: {subtitle_cid})" if subtitle_cid else ""))
-                    else:
-                        logger.warning(f"  ✗ Failed to generate {lang_code} subtitle")
+                    self._store_track(author, permlink, video, video_type, lang_code,
+                                      translated_segments, cid or hls_cid)
 
                 except Exception as e:
                     logger.error(f"  ✗ Error processing {lang_code}: {e}")
                     continue
+
+            # The author saved (or changed) their own subtitles while this pass ran:
+            # translate from those too, before the video counts as processed.
+            late = pick_source(self._video_rows(author, permlink, video, video_type))
+            if late and (not author_source or late['cid'] != author_source['cid']):
+                newer = self._load_author_source(author, permlink, video, video_type)
+                if newer:
+                    self._translate_author_source(author, permlink, video, video_type,
+                                                  newer, all_targets, cid or hls_cid)
 
             # Step 6: Cleanup
             logger.info("Step 6/6: Cleaning up temporary files...")
@@ -623,6 +593,177 @@ class SubtitleService:
             if 'video_path' in locals() and video_path:
                 self.ipfs_fetcher.cleanup_video(video_path)
             return False
+
+    # ── languages and tracks ────────────────────────────────────────────────
+
+    def _target_languages(self, is_premium: bool, video_duration_min: float) -> List[str]:
+        """The languages a video gets: the list (plus premium ones), less those too long for it."""
+        active_lang_configs = list(self.language_configs)
+        if is_premium and self.premium_language_configs:
+            active_lang_configs += self.premium_language_configs
+            logger.info(f"Premium user — adding {len(self.premium_language_configs)} extra languages")
+
+        eligible_languages = [
+            lang['code'] for lang in active_lang_configs
+            if lang.get('max_duration', 0) == 0
+            or video_duration_min <= lang.get('max_duration', 0)
+        ]
+        skipped = len(active_lang_configs) - len(eligible_languages)
+        if skipped:
+            logger.info(f"Skipping {skipped} languages (video too long)")
+        return eligible_languages
+
+    def _store_track(self, author: str, permlink: str, video: Dict[str, Any],
+                     video_type: str, lang_code: str, segments: List[Dict[str, Any]],
+                     video_cid: str, source_cid: str = None) -> bool:
+        """Write one language's SRT, pin it, and list it on the video's rows."""
+        # Generate SRT file
+        subtitle_path = self.subtitle_gen.create_subtitle_path(
+            author, permlink, lang_code
+        )
+
+        success = self.subtitle_gen.generate_srt(
+            segments,
+            subtitle_path
+        )
+
+        if success:
+            # Validate SRT format
+            self.subtitle_gen.validate_srt(subtitle_path)
+
+            # Add to IPFS and pin
+            subtitle_cid = None
+            remote_ok = None
+            if self.enable_ipfs_pin:
+                subtitle_cid = self.ipfs_fetcher.add_to_ipfs(subtitle_path)
+                if subtitle_cid and self.enable_remote_pin:
+                    remote_ok = self.ipfs_fetcher.pin_remote(
+                        subtitle_cid, self.remote_pin_url, subtitle_path)
+
+            # Save to MongoDB (never over a language the author wrote themselves)
+            if self.enable_mongo_write and subtitle_cid:
+                self.db.save_subtitle(
+                    author, permlink, video_cid, lang_code, subtitle_cid,
+                    video_type=video_type,
+                    video_created_at=video.get('created') or video.get('createdAt'),
+                    source_cid=source_cid,
+                )
+                # Track pin outcome so a retry job can re-pin what the
+                # (currently flaky) remote pin endpoint dropped.
+                if remote_ok is not None:
+                    self.db.record_remote_pin(
+                        author, permlink, lang_code, subtitle_cid,
+                        remote_ok, video_type=video_type)
+
+            # For embed videos cross-posted to Hive, mirror the file
+            # under hive_permlink so URLs like /subtitles/<owner>/3speak-<ts>.<lang>.srt resolve.
+            if self.enable_local_save and video_type in ('embed', 'audio'):
+                hive_permlink = video.get('hive_permlink')
+                if hive_permlink and hive_permlink != permlink:
+                    alias_path = self.subtitle_gen.create_subtitle_path(
+                        author, hive_permlink, lang_code
+                    )
+                    try:
+                        if os.path.lexists(alias_path):
+                            os.remove(alias_path)
+                        os.symlink(os.path.basename(subtitle_path), alias_path)
+                    except OSError as e:
+                        logger.warning(f"  Could not create hive_permlink alias: {e}")
+
+            # Remove local file if local save is disabled
+            if not self.enable_local_save:
+                try:
+                    os.remove(subtitle_path)
+                except OSError:
+                    pass
+
+            logger.info(f"  ✓ {lang_code} subtitle saved"
+                        + (f" (IPFS: {subtitle_cid})" if subtitle_cid else ""))
+            return True
+        logger.warning(f"  ✗ Failed to generate {lang_code} subtitle")
+        return False
+
+    # ── the author's own subtitles (author_subtitles.py) ───────────────────
+
+    def _video_rows(self, author: str, permlink: str, video: Dict[str, Any],
+                    video_type: str) -> List[Dict[str, Any]]:
+        """The video's own subtitle row, then the Hive post's ({} when missing)."""
+        hive_pl = video.get('hive_permlink') if video_type in ('embed', 'audio') else None
+        return self.db.subtitle_rows(author, permlink, hive_pl, AUTHOR_ROW_FIELDS)
+
+    def _load_author_source(self, author: str, permlink: str, video: Dict[str, Any],
+                            video_type: str, rows: List[Dict[str, Any]] = None):
+        """The author's source track with its lines, or None (none, or not readable)."""
+        source = pick_source(rows if rows is not None
+                             else self._video_rows(author, permlink, video, video_type))
+        if not source:
+            return None
+        if source['lang'] not in LANGUAGE_MAP:
+            logger.warning(f"Author subtitles in [{source['lang']}]: no translation model "
+                           f"for it, the transcript is the source")
+            return None
+        text = fetch_srt(source['cid'], self.ipfs_fetcher.ipfs_api_url, self.author_fetch_urls)
+        cues = parse_srt(text)
+        if not cues:
+            logger.warning(f"Author subtitles {source['cid']} could not be read: "
+                           f"the transcript is the source this time")
+            return None
+        logger.info(f"Author subtitles: {len(cues)} lines in [{source['lang']}], "
+                    f"the source of every translation")
+        return {**source, 'cues': cues}
+
+    def _translate_author_source(self, author: str, permlink: str, video: Dict[str, Any],
+                                 video_type: str, source: Dict[str, Any],
+                                 targets: List[str], video_cid: str) -> int:
+        """Translate the author's lines into every target language they need. Returns how many."""
+        rows = self._video_rows(author, permlink, video, video_type)
+        todo = plan_languages(targets, source, protected_languages(rows),
+                              rows[0].get('subtitle_from'), LANGUAGE_MAP)
+        if not todo:
+            logger.info("  Every language is translated from the author's current lines already")
+            return 0
+        logger.info(f"Step 5/6: Translating the author's [{source['lang']}] lines into "
+                    f"{len(todo)} languages: {', '.join(todo)}")
+        segments = for_translation(source['cues'])
+        done = 0
+        for code in todo:
+            try:
+                translated = self.translator.translate_segments(segments, source['lang'], code)
+                if self._store_track(author, permlink, video, video_type, code, translated,
+                                     video_cid, source_cid=source['cid']):
+                    done += 1
+            except Exception as e:
+                logger.error(f"  ✗ Error translating the author's lines to {code}: {e}")
+        return done
+
+    def _author_only_pass(self, author: str, permlink: str, video: Dict[str, Any],
+                          video_type: str, rows: List[Dict[str, Any]],
+                          is_premium: bool, video_cid: str) -> bool:
+        """A processed video's translations, made again from the author's lines."""
+        logger.info(f"\n⚡ Author subtitles: translations only for {author}/{permlink} [{video_type}]")
+        premium = is_premium or author in (self._premium_users or set())
+        seconds = rows[0].get('video_duration_seconds')
+        if seconds:
+            # Nothing new to translate (a video the normal poll comes back to):
+            # done without fetching the file.
+            targets = self._target_languages(premium, seconds / 60.0)
+            if not plan_languages(targets, pick_source(rows), protected_languages(rows),
+                                  rows[0].get('subtitle_from'), LANGUAGE_MAP):
+                logger.info("  Every language is translated from the author's current lines already")
+                return True
+        source = self._load_author_source(author, permlink, video, video_type, rows)
+        if not source:
+            # Nothing to retry the whole video for: the next edit queues it again.
+            return True
+        if not seconds:
+            targets = self._target_languages(premium, source['cues'][-1]['end'] / 60.0)
+        done = self._translate_author_source(author, permlink, video, video_type,
+                                             source, targets, video_cid)
+        if self.enable_mongo_write:
+            # Processed before it was linked to its Hive post: that row gets the rest
+            self.db.fill_alias_row(author, permlink, video_type)
+        logger.info(f"✓ {done} translations from the author's lines for {author}/{permlink}\n")
+        return True
 
     def _poll_once(self) -> int:
         """Run one polling cycle. Returns the number of videos processed."""

@@ -125,6 +125,23 @@ tags:
 6. **Save**: Store SRT files and metadata in MongoDB
 7. **Cleanup**: Remove temporary video files
 
+### The author's own subtitles
+
+A creator can write the subtitles of their video themselves in the uploader, in
+a language they pick. The checker stores that track like any author edit and
+marks it as the source (`subtitle_source: { lang, cid, at, by }` on the video's
+rows). Then:
+
+- every other language is translated from the author's lines, with their
+  timing, not from the Whisper transcript (Whisper still runs for the summary
+  and the tags, and for a spoken language outside the list);
+- a language the author wrote or corrected themselves (`subtitle_edits.<lang>`)
+  is never written over, on the video's row or on the Hive post's row;
+- `subtitle_from.<lang>` records the source file a translation was made from. A
+  video processed before the author saved (or changed) their lines is queued
+  again by the checker and only its translations are made again: no download,
+  no transcription.
+
 ## Database Collections
 
 ### `videos` Collection

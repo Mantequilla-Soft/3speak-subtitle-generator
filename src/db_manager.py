@@ -385,10 +385,15 @@ class DatabaseManager:
     def save_subtitle(self, author: str, permlink: str, video_cid: str,
                      language: str, subtitle_cid: str,
                      video_type: str = 'legacy',
-                     video_created_at: Optional[datetime] = None) -> bool:
+                     video_created_at: Optional[datetime] = None,
+                     source_cid: Optional[str] = None) -> bool:
         """
         Save subtitle CID for a language to the video's subtitle document.
         Uses one document per video, with subtitle CIDs keyed by language.
+
+        A language the author wrote or corrected themselves (listed in
+        `subtitle_edits`) is never written over, on this row or on the Hive
+        post's mirror row: the author's words win.
 
         Args:
             author: Video author
@@ -398,9 +403,11 @@ class DatabaseManager:
             subtitle_cid: IPFS CID of the subtitle file
             video_type: Source type ('legacy', 'embed', or 'audio')
             video_created_at: Original creation date of the video
+            source_cid: the author's source file this track was translated
+                from (see author_subtitles.py), recorded as subtitle_from.<lang>
 
         Returns:
-            True if successful
+            True if the track was saved on the video's own row
         """
         try:
             set_on_insert = {
@@ -411,50 +418,113 @@ class DatabaseManager:
             if video_created_at:
                 set_on_insert['video_created_at'] = video_created_at
 
-            self.subtitles_collection.update_one(
-                {'author': author, 'permlink': permlink},
-                {
-                    '$set': {
-                        'video_cid': video_cid,
-                        f'subtitles.{language}': subtitle_cid,
-                        'updated_at': datetime.now(),
-                    },
-                    '$setOnInsert': set_on_insert,
-                },
-                upsert=True,
-            )
-            logger.info(f"Saved subtitle CID for {author}/{permlink} [{language}]: {subtitle_cid}")
+            fields = {
+                'video_cid': video_cid,
+                f'subtitles.{language}': subtitle_cid,
+                'updated_at': datetime.now(),
+            }
+            if source_cid:
+                fields[f'subtitle_from.{language}'] = source_cid
+
+            saved = self._write_language(author, permlink, language, fields, set_on_insert)
+            if saved:
+                logger.info(f"Saved subtitle CID for {author}/{permlink} [{language}]: {subtitle_cid}")
 
             # For embed videos cross-posted to Hive, the frontend URL uses
             # hive_permlink (e.g. 3speak-1780432582318), not the embed permlink
             # (e.g. hxo8kawo). Mirror under hive_permlink so the public API resolves.
-            if video_type in ('embed', 'audio'):
-                col = self.embed_collection if video_type == 'embed' else self.embed_audio_collection
-                ev = col.find_one(
-                    {'owner': author, 'permlink': permlink},
-                    {'hive_permlink': 1, '_id': 0},
+            hive_pl = self._hive_permlink_for(author, permlink, video_type)
+            if hive_pl:
+                self._write_language(
+                    author, hive_pl, language,
+                    {**fields, 'is_alias': True, 'embed_permlink': permlink},
+                    set_on_insert,
                 )
-                hive_pl = ev.get('hive_permlink') if ev else None
-                if hive_pl and hive_pl != permlink:
-                    self.subtitles_collection.update_one(
-                        {'author': author, 'permlink': hive_pl},
-                        {
-                            '$set': {
-                                'video_cid': video_cid,
-                                f'subtitles.{language}': subtitle_cid,
-                                'updated_at': datetime.now(),
-                                'is_alias': True,
-                                'embed_permlink': permlink,
-                            },
-                            '$setOnInsert': set_on_insert,
-                        },
-                        upsert=True,
-                    )
-            return True
+            return saved
 
         except Exception as e:
             logger.error(f"Error saving subtitle: {e}")
             return False
+
+    def _write_language(self, author: str, permlink: str, language: str,
+                        fields: Dict[str, Any], set_on_insert: Dict[str, Any]) -> bool:
+        """
+        $set `fields` on a row unless the author has their own track in
+        `language` there. A missing row is made. False when the author's track
+        was kept.
+        """
+        key = {'author': author, 'permlink': permlink}
+        for _ in range(2):
+            r = self.subtitles_collection.update_one(
+                {**key, f'subtitle_edits.{language}': {'$exists': False}},
+                {'$set': fields},
+            )
+            if r.matched_count:
+                return True
+            # No row yet, or the author's own track: $setOnInsert only ever makes a
+            # row, it never touches one that exists, so the author's track is safe.
+            r = self.subtitles_collection.update_one(
+                key, {'$setOnInsert': {**set_on_insert, **fields}}, upsert=True,
+            )
+            if r.upserted_id is not None:
+                return True
+            row = self.subtitles_collection.find_one(key, {'subtitle_edits': 1, '_id': 0}) or {}
+            if (row.get('subtitle_edits') or {}).get(language):
+                logger.info(f"  Kept the author's own [{language}] track on {author}/{permlink}")
+                return False
+            # The row appeared between the two writes: once more
+        return False
+
+    def subtitle_rows(self, author: str, permlink: str,
+                      hive_permlink: Optional[str] = None,
+                      fields: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        """The video's own row, then the Hive post's mirror row ({} when missing)."""
+        keys = [permlink] + ([hive_permlink] if hive_permlink and hive_permlink != permlink else [])
+        return [
+            self.subtitles_collection.find_one({'author': author, 'permlink': key}, fields) or {}
+            for key in keys
+        ]
+
+    def fill_alias_row(self, author: str, permlink: str, video_type: str) -> None:
+        """
+        Give the Hive post's mirror row what the video's own row has and it
+        lacks: languages (never one the author wrote there), summary, title
+        translations and meta. A video processed before it was linked to its
+        Hive post has a mirror row with none of that.
+        """
+        hive_pl = self._hive_permlink_for(author, permlink, video_type)
+        if not hive_pl:
+            return
+        try:
+            fields = {'subtitles': 1, 'subtitle_edits': 1, 'summary_en': 1,
+                      'title_translations': 1, 'meta_cid': 1, 'video_cid': 1, '_id': 0}
+            own, alias = self.subtitle_rows(author, permlink, hive_pl, fields)
+            if not own:
+                return
+            have = alias.get('subtitles') or {}
+            authored = alias.get('subtitle_edits') or {}
+            set_on_insert = {'isEmbed': True, 'isAudio': video_type == 'audio', 'created_at': datetime.now()}
+            filled = []
+            for code, cid in (own.get('subtitles') or {}).items():
+                if code in have or authored.get(code):
+                    continue
+                if self._write_language(
+                        author, hive_pl, code,
+                        {f'subtitles.{code}': cid, 'is_alias': True, 'embed_permlink': permlink},
+                        set_on_insert):
+                    filled.append(code)
+            update = {
+                name: own[name]
+                for name in ('summary_en', 'title_translations', 'meta_cid', 'video_cid')
+                if own.get(name) and not alias.get(name)
+            }
+            if update:
+                self._mirror_subtitle_doc(author, hive_pl, permlink, update, video_type == 'audio')
+            if filled or update:
+                logger.info(f"  Filled the Hive post's row {author}/{hive_pl}: "
+                            f"{', '.join(sorted(filled) + sorted(update))}")
+        except Exception as e:
+            logger.error(f"Error filling the alias row of {author}/{permlink}: {e}")
 
     def _hive_permlink_for(self, author: str, permlink: str, video_type: str) -> Optional[str]:
         """Resolve the hive_permlink for an embed/audio video, if cross-posted to Hive."""
